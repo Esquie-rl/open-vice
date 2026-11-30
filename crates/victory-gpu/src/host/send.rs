@@ -27,6 +27,58 @@ pub(crate) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether only copies with bytes the title's buffer copies wrote lately go
+/// up out of memory of the submission's own, and the others straight out of
+/// their CPU sides (`VICTORY_SEND_OWN_COPIED=1`; off unless given). What the
+/// own memory is for are those copies ("a value to a buffer, a draw that
+/// reads it", twice in a row: done by us when each submission is prepared);
+/// what the title's CPU writes it does not write while the card reads it, as
+/// on the console. Taking every send into own memory cost ~3 ms a frame and
+/// all sends from the CPU sides took 4 ms off preparing a frame (an RTX
+/// 3080's run, `VICTORY_SEND_OWN=0`).
+pub(crate) fn own_copied() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| own() && crate::switch::on("VICTORY_SEND_OWN_COPIED"))
+}
+
+/// The 64 KiB blocks of title memory the title's buffer copies wrote, and
+/// the frame they last did ([`own_copied`]).
+static COPIED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// How many frames a block a copy wrote keeps its sends in own memory: past
+/// every submission that may still be in the air (the relay's two frames).
+const COPIED_FRAMES: u64 = 8;
+
+/// The title's buffer copy writes `[at, at + len)` ([`own_copied`]).
+pub(crate) fn note_copied(at: usize, len: usize) {
+    if !own_copied() || len == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut all = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    for block in at >> 16..=(at + len - 1) >> 16 {
+        all.insert(block, frame);
+    }
+    // (Now and then: what no copy wrote for a while goes.)
+    if all.len() > 4096 {
+        all.retain(|_, f| frame.saturating_sub(*f) <= COPIED_FRAMES);
+    }
+}
+
+/// Whether a title buffer copy wrote any of `[at, at + len)` lately.
+pub(crate) fn copied_lately(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let frame = crate::frame::current();
+    let all = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = all.as_ref() else {
+        return false;
+    };
+    (at >> 16..=(at + len - 1) >> 16).any(|block| all.get(&block).is_some_and(|f| frame.saturating_sub(*f) <= COPIED_FRAMES))
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -258,6 +310,10 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    /// Its long runs go up straight out of its CPU side's staging buffer
+    /// (`runs` then hold their own offsets as sources), not out of the
+    /// memory ([`own_copied`]): only its pairs were taken.
+    direct: Option<ID3D12Resource>,
 }
 
 /// Where a submission's bytes are taken to.
@@ -340,7 +396,9 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+/// `direct_from`: copies from this one on send their long runs straight out
+/// of their staging buffers, where they have one ([`own_copied`]).
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)], direct_from: usize) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -352,7 +410,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
-    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
+    for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
+        let direct = if dirty_idx >= direct_from { shadow.card_sides().and_then(|(staging, _, _)| staging.cloned()) } else { None };
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
@@ -364,6 +423,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 let w = len / 4;
                 words += w;
                 chunk_words += w;
+            } else if direct.is_some() {
+                runs.push((a, a as u64, len));
             } else {
                 runs.push((a, at, len));
                 at += (len as u64).next_multiple_of(16);
@@ -378,9 +439,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 chunk_start = idx + 1;
             }
         }
-        total_moves += runs.len();
+        if direct.is_none() {
+            total_moves += runs.len();
+        }
         total_pair_words += words as u64;
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { runs, pairs: (at, words as u32), direct });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
@@ -389,7 +452,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
-        if !copy.runs.is_empty() {
+        if !copy.runs.is_empty() && copy.direct.is_none() {
             let from = shadow.card_data() as usize;
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
@@ -501,12 +564,18 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
+        #[cfg(feature = "diagnostics")]
+        let _timed = crate::shadow::send_runs::Recording::start(
+            self.copies.iter().map(|c| c.runs.len()).sum(),
+            self.copies.iter().filter(|c| c.pairs.1 > 0).count(),
+        );
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            let source = copy.direct.as_ref().unwrap_or(source);
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };

@@ -4529,6 +4529,9 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// `dirty[..own_until]` goes up out of `own`, the rest straight out of
+    /// their CPU sides ([`send::own_copied`]).
+    own_until: usize,
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -6963,6 +6966,8 @@ impl Host {
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        #[cfg(feature = "diagnostics")]
+        let _timed = crate::shadow::send_runs::Part::start(crate::shadow::send_runs::RECORD);
         self.card_record(take, order, flown)
     }
 
@@ -6989,7 +6994,11 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        #[cfg(feature = "diagnostics")]
+        let timed = crate::shadow::send_runs::Part::start(crate::shadow::send_runs::DIRTY);
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        #[cfg(feature = "diagnostics")]
+        drop(timed);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
@@ -7016,7 +7025,39 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        #[cfg(feature = "diagnostics")]
+        let timed = crate::shadow::send_runs::Part::start(crate::shadow::send_runs::SNAPSHOT);
+        // With `own_copied`: the copies a title buffer copy wrote into lately
+        // first; the others send their long runs straight out of their CPU
+        // sides, and only their short ones (pairs) out of own memory.
+        let own_until = if send::own_copied() {
+            dirty.sort_by_key(|(shadow, ranges)| {
+                let start = shadow.span().0 as usize;
+                !ranges.iter().any(|&(a, b)| send::copied_lately(start + a, b - a))
+            });
+            dirty
+                .iter()
+                .take_while(|(shadow, ranges)| {
+                    let start = shadow.span().0 as usize;
+                    ranges.iter().any(|&(a, b)| send::copied_lately(start + a, b - a))
+                })
+                .count()
+        } else if send::own() {
+            dirty.len()
+        } else {
+            0
+        };
+        // (Every copy through `own`: those past `own_until` send only their
+        // short runs out of it, and their long ones straight up.)
+        let (own, own_until) = if send::own_copied() {
+            let own = send::take(self, &dirty, own_until);
+            let n = if own.is_some() { dirty.len() } else { 0 };
+            (own, n)
+        } else {
+            (if own_until > 0 { send::take(self, &dirty[..own_until], usize::MAX) } else { None }, own_until)
+        };
+        #[cfg(feature = "diagnostics")]
+        drop(timed);
         taking.end();
         Some(CardTake {
             declared,
@@ -7024,6 +7065,7 @@ impl Host {
             sent_as,
             dirty,
             whole,
+            own_until: if own.is_some() { own_until } else { 0 },
             own,
         })
     }
@@ -7040,6 +7082,7 @@ impl Host {
             dirty,
             whole,
             own,
+            own_until,
         } = take;
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -7088,14 +7131,16 @@ impl Host {
                                 }
                             }
                         }
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
+                        own.record(self, list, &dirty[..own_until], |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
-                    for (shadow, ranges) in &dirty {
+                    for (i, (shadow, ranges)) in dirty.iter().enumerate() {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() && !ranges.is_empty() {
+                        // Not out of own memory (none, or past `own_until`): straight out of the CPU side.
+                        let direct = own.is_none() || i >= own_until;
+                        if direct && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
@@ -7110,7 +7155,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if direct && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -7229,7 +7274,8 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.
-        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool)> = Vec::new();
+        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool)> =
+            Vec::with_capacity(declared.iter().map(|(_, r)| r.len()).sum::<usize>() + 16);
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -7293,6 +7339,7 @@ impl Host {
             let work = work.as_mut()?;
             let mut at = work.taken;
             let mut any_compared = false;
+            plan.ranges.reserve(prepared_ranges.len());
             for (shadow, from, to, span, twin, picked_range, lazy) in prepared_ranges {
                 let fits = u64::from(at + span.pieces) * 4 <= shared.differs.2;
                 if picked_range && !fits {
@@ -10795,12 +10842,14 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                send::note_copied(dst as usize, len);
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
+        send::note_copied(dst as usize, len);
         deferred.title_written();
         self.changed_something();
     }

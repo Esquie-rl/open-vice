@@ -6466,6 +6466,17 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        if refresh_kinds::on() {
+            let started = std::time::Instant::now();
+            let copied = self.update_free_inner(from, to);
+            refresh_kinds::note(from, to, copied, started.elapsed());
+            return copied;
+        }
+        self.update_free_inner(from, to)
+    }
+
+    fn update_free_inner(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
@@ -6498,6 +6509,256 @@ impl Shadow {
         to - from
     }
 
+}
+
+/// Diagnostics: which title memory the refreshes of host copies copy from
+/// (`VICTORY_REFRESH_KINDS=1`, off by default): every 5 s a line of the
+/// refreshes per frame, those that copied something, their bytes and time,
+/// by what the title asked the memory to be: write-combined (its CPU writes
+/// it and does not read it: upload memory, [`is_write_combined`]), read-only
+/// to the GPU ([`GPU_READONLY`]), or other. To see whether the refreshes
+/// that copy are the title's per-frame upload memory, which a guard
+/// faults on and protects again every frame for bytes known to change.
+#[cfg(feature = "diagnostics")]
+mod refresh_kinds {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_KINDS").is_some_and(|v| v == "1"))
+    }
+
+    const KINDS: [&str; 3] = ["write-combined", "read-only to the GPU", "other"];
+    /// Per kind: refreshes, of them those that copied, bytes copied, ns of
+    /// those that copied, ns of the others.
+    static STATS: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+
+    /// Parts of the refreshes' copying, all kinds together ([`part`]): for
+    /// copies in the card's memory, reading title memory (`copy_mapped`),
+    /// comparing it with the copy and putting what changed in
+    /// (`word_runs_and_update`), and noting the changed runs to be sent up;
+    /// for the others, the plain copy. What a refresh took beside these is
+    /// asking what was written and choosing the pages (the write watch, the
+    /// guards, `copy_stale`).
+    pub(super) const READ: usize = 0;
+    pub(super) const COMPARE: usize = 1;
+    pub(super) const RECORD: usize = 2;
+    pub(super) const PLAIN: usize = 3;
+    const PARTS: [&str; 4] = ["reading title memory", "comparing and updating the copy", "noting what to send up", "plain copies"];
+    static PART: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(super) fn part(which: usize, took: std::time::Duration) {
+        PART[which].fetch_add(took.as_nanos() as u64, Relaxed);
+    }
+
+    fn gpu_readonly(start: u64, end: u64) -> bool {
+        let all = super::GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+        all.iter().any(|&(a, b)| a <= start && end <= b)
+    }
+
+    pub(super) fn note(from: usize, to: usize, copied: usize, took: std::time::Duration) {
+        let (start, len) = (from as u64, (to - from) as u64);
+        let kind = if super::is_write_combined(start, len) {
+            0
+        } else if gpu_readonly(start, start + len) {
+            1
+        } else {
+            2
+        };
+        let s = &STATS[kind];
+        s[0].fetch_add(1, Relaxed);
+        let ns = took.as_nanos() as u64;
+        if copied > 0 {
+            s[1].fetch_add(1, Relaxed);
+            s[2].fetch_add(copied as u64, Relaxed);
+            s[3].fetch_add(ns, Relaxed);
+        } else {
+            s[4].fetch_add(ns, Relaxed);
+        }
+        line();
+    }
+
+    fn line() {
+        let now = std::time::Instant::now();
+        let frame = crate::frame::current();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((at, from_frame)) = *last else {
+            *last = Some((now, frame));
+            return;
+        };
+        if now.duration_since(at).as_secs() < 5 {
+            return;
+        }
+        *last = Some((now, frame));
+        drop(last);
+        let frames = frame.saturating_sub(from_frame).max(1) as f64;
+        let parts: Vec<String> = KINDS
+            .iter()
+            .zip(&STATS)
+            .map(|(name, s)| {
+                let [n, c, b, t_c, t_n] = [0, 1, 2, 3, 4].map(|i| s[i].swap(0, Relaxed) as f64 / frames);
+                format!(
+                    "{name}: {n:.0} refreshes, {c:.0} copied {:.1} MB in {:.2} ms, the others {:.2} ms",
+                    b / 1e6,
+                    t_c / 1e6,
+                    t_n / 1e6
+                )
+            })
+            .collect();
+        tracing::info!("refreshes of host copies per frame, by the title memory they read (VICTORY_REFRESH_KINDS): {}", parts.join("; "));
+        let split: Vec<String> = PARTS
+            .iter()
+            .zip(&PART)
+            .map(|(name, ns)| format!("{name} {:.2} ms", ns.swap(0, Relaxed) as f64 / frames / 1e6))
+            .collect();
+        tracing::info!("the refreshes' copying per frame, all threads (VICTORY_REFRESH_KINDS): {}", split.join(", "));
+    }
+}
+
+/// Diagnostics: the runs of changed bytes refreshes send up to copies in the
+/// card's memory, and what sending them costs (`VICTORY_SEND_RUNS=1`, off by
+/// default). Every 5 s a line per frame: the runs found ([`note`], each
+/// refresh's runs in order), how many go as pairs (up to 256 bytes) and how
+/// many as a copy each, how many there would be if runs closer than 64, 256,
+/// 1,024 or 4,096 bytes were joined and what that adds in bytes; and the
+/// recording of the sends ([`Recording`]): its time, its copies and its
+/// scatter dispatches. To see whether joining runs, or sending all of them
+/// through one scatter, would spare the thousands of copy commands a frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod send_runs {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_RUNS").is_some_and(|v| v == "1"))
+    }
+
+    const GAPS: [usize; 4] = [64, 256, 1024, 4096];
+    /// Runs, bytes, runs of up to 256 bytes; then per gap: runs once joined,
+    /// bytes added.
+    static RUNS: [AtomicU64; 3 + 2 * GAPS.len()] = [const { AtomicU64::new(0) }; 3 + 2 * GAPS.len()];
+    /// Recording: ns, copies, scatter dispatches (copies with pairs), calls.
+    static REC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+
+    /// Parts of the submission's step for copies in the card's memory, timed
+    /// ([`Part`]): finding the dirty ranges (`card_dirty`), taking their bytes
+    /// into the submission's own memory (`send::take`), and `card_record`
+    /// (the sends' recording, which [`Recording`] times apart, and the
+    /// compare's planning and recording).
+    pub(crate) const DIRTY: usize = 0;
+    pub(crate) const SNAPSHOT: usize = 1;
+    pub(crate) const RECORD: usize = 2;
+    static PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Times a [`PARTS`] entry while alive.
+    pub(crate) struct Part(Option<(usize, std::time::Instant)>);
+
+    impl Part {
+        pub(crate) fn start(which: usize) -> Part {
+            Part(on().then(|| (which, std::time::Instant::now())))
+        }
+    }
+
+    impl Drop for Part {
+        fn drop(&mut self) {
+            if let Some((which, t)) = self.0 {
+                PARTS[which].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+    }
+
+    /// One refresh's runs `(from, to)`, in order.
+    pub(super) fn note(runs: &[(usize, usize)]) {
+        if !on() {
+            return;
+        }
+        RUNS[0].fetch_add(runs.len() as u64, Relaxed);
+        RUNS[1].fetch_add(runs.iter().map(|r| (r.1 - r.0) as u64).sum(), Relaxed);
+        RUNS[2].fetch_add(runs.iter().filter(|r| r.1 - r.0 <= 256).count() as u64, Relaxed);
+        for (i, &gap) in GAPS.iter().enumerate() {
+            let (mut joined, mut added) = (0u64, 0u64);
+            let mut end: Option<usize> = None;
+            for &(a, b) in runs {
+                match end {
+                    Some(e) if a >= e && a - e <= gap => added += (a - e) as u64,
+                    _ => joined += 1,
+                }
+                end = Some(end.map_or(b, |e| e.max(b)));
+            }
+            RUNS[3 + 2 * i].fetch_add(joined, Relaxed);
+            RUNS[4 + 2 * i].fetch_add(added, Relaxed);
+        }
+        line();
+    }
+
+    /// Times a recording of the sends while alive.
+    pub(crate) struct Recording(Option<std::time::Instant>);
+
+    impl Recording {
+        pub(crate) fn start(copies: usize, dispatched: usize) -> Recording {
+            if !on() {
+                return Recording(None);
+            }
+            REC[1].fetch_add(copies as u64, Relaxed);
+            REC[2].fetch_add(dispatched as u64, Relaxed);
+            REC[3].fetch_add(1, Relaxed);
+            Recording(Some(std::time::Instant::now()))
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                REC[0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                line();
+            }
+        }
+    }
+
+    fn line() {
+        let now = std::time::Instant::now();
+        let frame = crate::frame::current();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((at, from_frame)) = *last else {
+            *last = Some((now, frame));
+            return;
+        };
+        if now.duration_since(at).as_secs() < 5 {
+            return;
+        }
+        *last = Some((now, frame));
+        drop(last);
+        let f = frame.saturating_sub(from_frame).max(1) as f64;
+        let r: Vec<f64> = RUNS.iter().map(|c| c.swap(0, Relaxed) as f64 / f).collect();
+        let rec: Vec<f64> = REC.iter().map(|c| c.swap(0, Relaxed) as f64 / f).collect();
+        let parts: Vec<f64> = PARTS.iter().map(|c| c.swap(0, Relaxed) as f64 / f / 1e6).collect();
+        tracing::info!(
+            "the step for copies in the card's memory per frame, all threads (VICTORY_SEND_RUNS): finding the dirty ranges {:.2} ms, taking their bytes into the submission's memory {:.2} ms, card_record {:.2} ms (of it recording the sends {:.2} ms; the rest the compare's planning and recording)",
+            parts[0],
+            parts[1],
+            parts[2],
+            rec[0] / 1e6,
+        );
+        let joined: Vec<String> = GAPS
+            .iter()
+            .enumerate()
+            .map(|(i, gap)| format!("{gap} B: {:.0} runs, +{:.2} MB", r[3 + 2 * i], r[4 + 2 * i] / 1e6))
+            .collect();
+        tracing::info!(
+            "sends to copies in the card's memory per frame (VICTORY_SEND_RUNS): {:.0} runs of {:.1} MB, {:.0} of them up to 256 bytes (pairs), {:.0} longer (a copy each); joined across gaps of up to {}; recording the sends {:.2} ms in {:.0} recordings, {:.0} copies, {:.0} scatter dispatches",
+            r[0],
+            r[1] / 1e6,
+            r[2],
+            r[0] - r[2],
+            joined.join(", "),
+            rec[0] / 1e6,
+            rec[3],
+            rec[1],
+            rec[2],
+        );
+    }
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
@@ -6913,7 +7174,14 @@ impl Shadow {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
+                #[cfg(feature = "diagnostics")]
+                let timed = refresh_kinds::on().then(std::time::Instant::now);
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                #[cfg(feature = "diagnostics")]
+                let timed = timed.map(|t| {
+                    refresh_kinds::part(refresh_kinds::READ, t.elapsed());
+                    std::time::Instant::now()
+                });
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -6937,6 +7205,10 @@ impl Shadow {
                         }
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                if let Some(t) = timed {
+                    refresh_kinds::part(refresh_kinds::COMPARE, t.elapsed());
+                }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
@@ -6944,12 +7216,20 @@ impl Shadow {
                 at += n;
             }
         });
+        #[cfg(feature = "diagnostics")]
+        let timed = refresh_kinds::on().then(std::time::Instant::now);
         if whole {
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
         } else if !all_runs.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            send_runs::note(&all_runs);
             self.changed_runs(all_runs.iter().copied());
             self.card_changed_runs(all_runs.into_iter());
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = timed {
+            refresh_kinds::part(refresh_kinds::RECORD, t.elapsed());
         }
         if send_total != 0 {
             SEND[0].fetch_add(send_total, Ordering::Relaxed);
@@ -6980,7 +7260,13 @@ impl Shadow {
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
+            #[cfg(feature = "diagnostics")]
+            let timed = refresh_kinds::on().then(std::time::Instant::now);
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            #[cfg(feature = "diagnostics")]
+            if let Some(t) = timed {
+                refresh_kinds::part(refresh_kinds::PLAIN, t.elapsed());
+            }
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
