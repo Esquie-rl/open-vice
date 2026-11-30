@@ -40,11 +40,23 @@ du jeu sur PC, à partir de la copie du joueur), réglé pour **une RTX 4080 Lap
 
 **Écartés volontairement** : 2 commits « ci » de VIctory-Fox qui désactivent des tests existants et son
 commit « Revert » (raison inconnue) ; `KLBF_FACE_FIX` (défaut propre à AMD sous Proton) ; le chargeur
-automatique de DLL (`load_mods`) et le mod MFG Unlocker (code tiers non signé).
+automatique de DLL (`load_mods`) et le mod MFG Unlocker (code tiers non signé) ; `cdacce26` de foxhound
+(barrière d'aliasing réservée aux textures de pool) : la base a déjà l'équivalent (`pool::is_pooled`,
+utilisé dans `host.rs` avant la barrière).
+
+## Lanceur
+
+`scripts/play-openvice.ps1` : le lanceur de la base (`play-foxhound.ps1`) avec trois réglages posés par
+OpenVice (`VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_CARD_STEPS=1`, `VICTORY_TREE_FIX=1`). Chacun est justifié
+dans l'en-tête du script ; ce sont des rapports d'autres joueurs, pas des mesures faites ici.
 
 ## État (honnête)
 
-- Compilation d'ensemble et tests : **en cours de vérification**.
+- Vérifié : le crate `victory-gpu` et ses tests compilent (`cargo check`) ; le test unitaire du correctif
+  d'arbres passe ; les avertissements du compilateur (2 dans `victory-shader`, 18 dans `victory-gpu`) sont
+  **identiques à ceux de la base** : les fusions n'en ajoutent aucun.
+- Pas encore fait : compilation release du programme complet, `clippy -D warnings` sur l'ensemble du
+  workspace, `cargo test --workspace`.
 - **Rien n'a été lancé dans le jeu** : les correctifs d'arbres et de visages reposent sur l'analyse de
   leurs auteurs et doivent être confirmés à l'écran.
 - Ray tracing : **désactivé** (aucune source n'en a une version qui éclaire). Les ombres noires et les
