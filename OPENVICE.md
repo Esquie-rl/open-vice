@@ -50,6 +50,51 @@ utilisé dans `host.rs` avant la barrière).
 OpenVice (`VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_CARD_STEPS=1`, `VICTORY_TREE_FIX=1`). Chacun est justifié
 dans l'en-tête du script ; ce sont des rapports d'autres joueurs, pas des mesures faites ici.
 
+## Démarrage rapide (autre PC, autre personne ou autre agent)
+
+Prérequis : Windows 11, un GPU NVIDIA RTX récent, 32 Go de RAM au minimum (64 conseillés), Rust (version
+épinglée dans `rust-toolchain.toml`), les Visual Studio Build Tools (C++), Git, et **sa propre copie** du
+jeu (version Xbox Series 1.0.2.1 : le dossier qui contient `game_scarlett_master.exe`).
+
+```powershell
+# 1. Compiler, depuis ce dossier (le lanceur cherche target\release\victory.exe ici)
+cargo build --release --locked -p victory
+
+# 2. Données, caches, journaux et sauvegardes hors du dépôt
+$env:VICTORY_HOME = 'D:\OpenVice\home'
+$env:VICTORY_GAME_DIR = 'D:\MaCopie\GTA6.Xbox.v1.0.2.1'
+target\release\victory.exe config                  # vérifie les chemins
+
+# 3. Facultatif : DLSS et génération d'images (fichiers officiels de NVIDIA, signatures vérifiées, ~70 Mo)
+target\release\victory.exe get-dlss
+target\release\victory.exe upscaler-check --device # dit si DLSS et la génération d'images marchent ici
+
+# 4. Premier lancement : préchargement des shaders (~8 min), puis le jeu s'ouvre
+.\scripts\play-openvice-vitesse.ps1 -Exe "$env:VICTORY_GAME_DIR\game_scarlett_master.exe" -Dlss performance -Preload -NoPreloadWindow
+```
+
+Ensuite, même commande sans `-Preload` (une minute jusqu'au jeu). Profil visuel : `play-openvice.ps1`.
+Pour reprendre une partie, copier un dossier `saves` existant dans `$env:VICTORY_HOME\data\7952987A\saves`.
+Sur un écran 16:10, garder `VICTORY_NATIVE_SIZE=2560x1440` (posé par le profil vitesse).
+
+## Mesures sur la machine de référence
+
+RTX 4080 Laptop 12 Go, i9-12900HX, 64 Go, Windows 11, mode **silencieux** de MSI Center, sauvegarde du
+prologue (2026-11-30). Médiane des mesures de 5 s en jeu.
+
+| Essai | Réglages | Médiane | Préparation (CPU) | GPU |
+|---|---|---|---|---|
+| A | `play-openvice.ps1`, upscaling du jeu, scène 1080p vers 1440p | 3,7 fps | 166 ms par image | 8,5 ms |
+| B | `play-openvice-vitesse.ps1`, DLSS Performance | 3,5 fps | 183 ms par image | 7,8 ms |
+
+- La frame est limitée par **un seul thread**, celui qui prépare les soumissions : en mode silencieux le
+  processeur reste vers 2,2 GHz (fréquence de base), un cœur à ~90 %, le GPU à ~6 %.
+- Dans ce thread : rafraîchissements des copies 30 à 44 ms par image (5 800 à 8 000, dont 85 % ne copient
+  rien), copies 14-15 ms, copies dans la mémoire de la carte 11-15 ms, interrogation du suivi d'écritures
+  8-10 ms. Les accélérations existantes (`WIDE_REFRESH`, `REFRESH_FRONT`, `REFRESH_AHEAD`) sont déjà actives.
+- Trois sessions, aucune perte de GPU, aucun plantage. Avec DLSS sans génération d'images, Streamline signale
+  une fois que `presentCommon()` n'est pas appelé (sans effet visible constaté).
+
 ## État (honnête)
 
 - Vérifié : le crate `victory-gpu` et ses tests compilent (`cargo check`) ; le test unitaire du correctif
