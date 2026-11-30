@@ -85,9 +85,15 @@ $before = @(Get-ChildItem $logs -Filter 'victory-nvidia-*.log' -ErrorAction Sile
 
 $switches = [ordered]@{ VICTORY_TREE_FIX = '1'; VICTORY_NATIVE_SIZE = '2560x1440'; VICTORY_REFRESH_KINDS = '1' }
 $switches.VICTORY_KEYS = (15..75 | Where-Object { $_ % 5 -eq 0 } | ForEach-Object { "${_}:Enter" }) -join ','
-foreach ($pair in ($More -split ',' | Where-Object { $_ -match '=' })) {
-    $name, $value = $pair -split '=', 2
-    $switches[$name.Trim()] = $value.Trim()
+# A value may hold commas (VICTORY_FAULT_BOOK_AT=150,200,250): a piece that does not start a new
+# VICTORY_ name goes on the value before it.
+$last = $null
+foreach ($piece in ($More -split ',')) {
+    if ($piece -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
+        $last = $Matches[1]; $switches[$last] = $Matches[2].Trim()
+    } elseif ($last -and $piece.Trim()) {
+        $switches[$last] = $switches[$last] + ',' + $piece.Trim()
+    }
 }
 $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
 $table = ($switches.GetEnumerator() | ForEach-Object { "$($_.Key)=$(& $q $_.Value)" }) -join '; '
