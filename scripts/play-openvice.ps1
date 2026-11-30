@@ -1,4 +1,4 @@
-# OpenVice launcher: the base's launcher (play-foxhound.ps1, also reached as play-nvidia.ps1) with OpenVice's
+# Open Vice launcher: the base's launcher (play-foxhound.ps1, also reached as play-nvidia.ps1) with Open Vice's
 # own defaults on top. Nothing of the base's launcher is copied or changed.
 #
 #   .\scripts\play-openvice.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'

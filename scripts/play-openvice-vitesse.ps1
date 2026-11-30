@@ -1,5 +1,5 @@
-# OpenVice launcher, "speed" profile: the base's own speed defaults kept as they are (VICTORY_CARD_STEPS=2,
-# VICTORY_TEXTURE_NO_WAIT=1), plus what OpenVice adds. For the picture-first profile, use play-openvice.ps1.
+# Open Vice launcher, "speed" profile: the base's own speed defaults kept as they are (VICTORY_CARD_STEPS=2,
+# VICTORY_TEXTURE_NO_WAIT=1), plus what Open Vice adds. For the picture-first profile, use play-openvice.ps1.
 #
 #   .\scripts\play-openvice-vitesse.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Dlss performance
 #   .\scripts\play-openvice-vitesse.ps1 -Exe ... -Dlss performance -FrameGen    frames shown doubled (RTX 40)
@@ -7,7 +7,7 @@
 # Every option of play-foxhound.ps1 goes through (see the top of that file), except -More: it is used here.
 #
 # Why these, and not play-openvice.ps1's:
-#   - In the first OpenVice run (RTX 4080 Laptop, silent power mode, 2026-11-30), VICTORY_TEXTURE_NO_WAIT=0
+#   - In the first Open Vice run (RTX 4080 Laptop, silent power mode, 2026-11-30), VICTORY_TEXTURE_NO_WAIT=0
 #     gave texture stalls of up to 742 ms in a frame; the base's 1 does not wait for the remap lock. It may
 #     cost faces (reports in fxceless/victory-fork#1268 and #1379): check them on screen.
 #   - VICTORY_CARD_STEPS is left at the base's 2 (steps done on the card instead of waiting for it).

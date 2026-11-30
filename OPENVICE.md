@@ -1,4 +1,4 @@
-# OpenVice
+# Open Vice
 
 Arbre de fusion de la famille VIctory (couche de compatibilité qui fait tourner la version Xbox Series
 du jeu sur PC, à partir de la copie du joueur), réglé pour **une RTX 4080 Laptop 12 Go**
@@ -6,8 +6,8 @@ du jeu sur PC, à partir de la copie du joueur), réglé pour **une RTX 4080 Lap
 
 **Ce dépôt ne contient aucune donnée du jeu.** Le joueur fournit sa copie.
 
-> Ne pas confondre avec le dossier `Open-Vice` (l'ancien projet, bâti sur fxceless/victory-gta6).
-> OpenVice est un arbre distinct : base `VIctory-NVIDIA`, sources fusionnées une à une.
+> Succède à la branche `open-vice-fx` (l'ancien Open Vice, bâti sur fxceless/victory-gta6), conservée telle quelle.
+> Cette branche est un arbre distinct : base `VIctory-NVIDIA`, sources fusionnées une à une.
 
 ## Base
 
@@ -47,7 +47,7 @@ utilisé dans `host.rs` avant la barrière).
 ## Lanceur
 
 `scripts/play-openvice.ps1` : le lanceur de la base (`play-foxhound.ps1`) avec trois réglages posés par
-OpenVice (`VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_CARD_STEPS=1`, `VICTORY_TREE_FIX=1`). Chacun est justifié
+Open Vice (`VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_CARD_STEPS=1`, `VICTORY_TREE_FIX=1`). Chacun est justifié
 dans l'en-tête du script ; ce sont des rapports d'autres joueurs, pas des mesures faites ici.
 
 ## Démarrage rapide (autre PC, autre personne ou autre agent)
@@ -61,7 +61,7 @@ jeu (version Xbox Series 1.0.2.1 : le dossier qui contient `game_scarlett_master
 cargo build --release --locked -p victory
 
 # 2. Données, caches, journaux et sauvegardes hors du dépôt
-$env:VICTORY_HOME = 'D:\OpenVice\home'
+$env:VICTORY_HOME = 'D:\Open Vice\home'
 $env:VICTORY_GAME_DIR = 'D:\MaCopie\GTA6.Xbox.v1.0.2.1'
 target\release\victory.exe config                  # vérifie les chemins
 

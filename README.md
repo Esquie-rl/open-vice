@@ -1,4 +1,4 @@
-# OpenVice
+# Open Vice
 
 Arbre de fusion de la famille VIctory, réglé pour une **RTX 4080 Laptop 12 Go**, qui fait tourner la
 version Xbox Series du jeu sur PC à partir de **la copie du joueur**. **Ce dépôt ne contient aucune donnée du

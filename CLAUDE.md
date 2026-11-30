@@ -1,4 +1,4 @@
-# OpenVice : instructions pour Claude
+# Open Vice : instructions pour Claude
 
 @OPENVICE.md
 
