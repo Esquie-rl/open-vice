@@ -14,6 +14,9 @@
 
 use std::fmt;
 
+#[cfg(target_arch = "x86_64")]
+mod wide;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -711,6 +714,11 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
 ) -> Result<(), Error> {
     debug_assert!(PER == 1 || PER == 2);
     debug_assert_eq!(STRIDE, LANES * PER);
+    #[cfg(target_arch = "x86_64")]
+    if wide::available() && !scalar_only() {
+        // SAFETY: the processor has what the vector rounds need.
+        return unsafe { wide::lanes_strip::<LANES, PER, STRIDE>(t, widths, lanes, src, src_pos, records) };
+    }
     let strip_blocks = records.len();
     if strip_blocks == 0 {
         return Ok(());
@@ -879,6 +887,32 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     }
 
     Ok(())
+}
+
+/// Whether the tests asked this thread for the scalar rounds even where
+/// the vector ones run ([`with_scalar_rounds`]).
+#[cfg(test)]
+fn scalar_only() -> bool {
+    SCALAR_ONLY.get()
+}
+
+#[cfg(not(test))]
+fn scalar_only() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCALAR_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's lanes on the scalar rounds.
+#[cfg(test)]
+fn with_scalar_rounds<T>(f: impl FnOnce() -> T) -> T {
+    SCALAR_ONLY.set(true);
+    let result = f();
+    SCALAR_ONLY.set(false);
+    result
 }
 
 // Block reconstruction helpers.
@@ -3278,6 +3312,88 @@ mod tests {
                 r
             })
             .collect()
+    }
+
+    /// The vector rounds (where this processor has AVX-512) decode what the
+    /// scalar ones decode, and fail alike, on every format: valid
+    /// multi-fragment streams across strip boundaries and cut short, and
+    /// noise on the shipped, the synthetic and skewed tables. The skewed ones
+    /// give bucket 0 a single slot (its quotient must stay 0) and buckets 2
+    /// and up frequency 1 (the quotient is the offset); there the oracle is
+    /// checked too.
+    #[test]
+    fn the_vector_rounds_decode_what_the_scalar_ones_do() {
+        #[cfg(target_arch = "x86_64")]
+        if !wide::available() {
+            eprintln!("no AVX-512 here: both runs take the scalar rounds");
+        }
+        let builtin = Tables::builtin().unwrap();
+        let builtin_ref = ref_oracle::RefTables::builtin().unwrap();
+        let synth = Tables::parse(&tables()).unwrap();
+        let mut skewed_raw = tables();
+        for m in 0..MODELS {
+            let used = m / 16 + 2;
+            let rest = (1u32 << 16) - 2 - (2..used).map(|b| 1u32 << (b - 1)).sum::<u32>();
+            for b in 0..used {
+                let f = match b {
+                    0 => 2,
+                    1 => rest,
+                    _ => 1,
+                };
+                skewed_raw[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
+            }
+        }
+        let skewed = Tables::parse(&skewed_raw).unwrap();
+        let skewed_ref = ref_oracle::RefTables::parse(&skewed_raw).unwrap();
+        let both = |bc: u8, src: &[u8], blocks: usize, t: &Tables| {
+            let bytes = blocks * if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let (mut wide, mut scalar) = (vec![0u8; bytes], vec![0u8; bytes]);
+            let wide_result = decode(bc, src, &mut wide, t);
+            let scalar_result = with_scalar_rounds(|| decode(bc, src, &mut scalar, t));
+            assert_eq!((&wide_result, &wide), (&scalar_result, &scalar), "BC{bc}, {blocks} blocks, {} bytes", src.len());
+            (wide_result, wide)
+        };
+        for (bc, widths, per) in [
+            (1u8, &BC1_WIDTHS[..], 1usize),
+            (3, &BC3_WIDTHS[..], 2),
+            (4, &BC4_WIDTHS[..], 1),
+            (5, &BC5_WIDTHS[..], 2),
+            (6, &BC6_WIDTHS[..], 2),
+            (7, &BC7_WIDTHS[..], 2),
+        ] {
+            for blocks in [1usize, 255, 257, 600] {
+                let recs = valid_records_for(bc, &builtin, blocks, 0x5eed ^ u64::from(bc) ^ blocks as u64);
+                let src = stream_multi_fragment(&builtin_ref, widths, per, &recs, 90);
+                for cut in [src.len(), src.len() * 3 / 4, src.len() / 2, 9] {
+                    let _ = both(bc, &src[..cut], blocks, &builtin);
+                }
+                assert!(both(bc, &src, blocks, &builtin).0.is_ok());
+            }
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..300 {
+            let src: Vec<u8> = (0..(round * 29) % 2500)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            let blocks = 1 + round % 60;
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                for t in [&builtin, &synth] {
+                    let _ = both(bc, &src, blocks, t);
+                }
+                let (result, got) = both(bc, &src, blocks, &skewed);
+                let mut want = vec![0u8; got.len()];
+                let want_result = ref_oracle::decode(bc, &src, &mut want, &skewed_ref);
+                assert_eq!(result, want_result, "skewed noise round {round} BC{bc}");
+                if result.is_ok() {
+                    assert_eq!(got, want, "skewed noise round {round} BC{bc}");
+                }
+            }
+        }
     }
 
     /// The fast paths decode exactly what one lane step at a time does, on
