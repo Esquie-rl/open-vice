@@ -3153,6 +3153,10 @@ fn look_for_idle(fresh: bool) {
         }
         None => (idle_ms, most),
     };
+    let over_budget = memory.is_some_and(|[budget, used, ..]| budget != 0 && used >= budget);
+    PRESSURE_URGENT.store(over_budget, Relaxed);
+    LAST_MORE_FRAME.store(crate::frame::current(), Relaxed);
+    LAST_MORE_MS.store(crate::host::now_ms(), Relaxed);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3224,9 +3228,168 @@ fn look_for_idle(fresh: bool) {
         }
         FROM.store(if cut || looked == left { next } else { 0 }, Relaxed);
     }
-    // With a limit, the longest idle first.
+    // Without one, while textures are kept for minutes, a part of them at
+    // each look, the next one at the next: a play has over 100,000
+    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    const PART: usize = 8192;
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    let slice_allowed = flush == 0 && !whole && deadline.is_some();
+    let began = std::time::Instant::now();
+    // With a limit, the longest idle first. Under `VICTORY_SWEEP_SLICE_US`
+    // (the default), both collecting candidates and draining them are
+    // time-sliced across frames so hitting the VRAM line never freezes the
+    // submitting thread for 200+ ms every second.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX && fresh {
+    let mut pressure_active = false;
+    if slice_allowed && ((most != u64::MAX && fresh) || PRESSURE_LEFT.load(Relaxed) != 0) {
+        let mut pq = PRESSURE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !pq.pending.is_empty() && most == u64::MAX && fresh {
+            // Card dropped back below its line: finish reporting and return to
+            // the normal idle sweep.
+            SWEEP_LIMITED[0].fetch_add(1, Relaxed);
+            SWEEP_LIMITED[1].fetch_add(pq.started_most, Relaxed);
+            SWEEP_LIMITED[2].fetch_add(pq.freed_bytes, Relaxed);
+            SWEEP_LIMITED[3].fetch_add(pq.started_len, Relaxed);
+            pq.pending.clear();
+            PRESSURE_LEFT.store(0, Relaxed);
+        } else {
+            pressure_active = true;
+            IDLE_LEFT.store(0, Relaxed);
+            let mut pressure_bytes = 0u64;
+            let mut pressure_scan_cut = false;
+            if pq.pending.is_empty() && most != u64::MAX && fresh {
+                let scan_from = PRESSURE_SCAN_FROM.load(Relaxed);
+                let mut collected: Vec<(u64, usize)> = Vec::new();
+                let (mut scan_looked, mut scan_next, mut scan_cut) = (0usize, 0usize, false);
+                for &at in all.range(scan_from..) {
+                    if out_of_time(scan_looked, deadline) {
+                        scan_next = at;
+                        scan_cut = true;
+                        break;
+                    }
+                    scan_looked += 1;
+                    // SAFETY: table lock `all` is held.
+                    let r = unsafe { &*(at as *const Resource) };
+                    let used = r.host.used.load(Relaxed);
+                    if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                        collected.push((used & 0xffff_ffff, at));
+                    }
+                }
+                PRESSURE_SCAN_FROM.store(if scan_cut { scan_next } else { 0 }, Relaxed);
+                sort_oldest_last(&mut collected);
+                pq.pending = collected.into_iter().map(|(_, at)| at).collect();
+                pq.most_left = most;
+                pq.idle_ms = idle_ms;
+                pq.started_most = most;
+                pq.started_len = pq.pending.len() as u64;
+                pq.freed_bytes = 0;
+                pressure_scan_cut = scan_cut;
+            } else if most != u64::MAX && fresh {
+                pq.most_left = pq.most_left.max(most);
+                pq.idle_ms = idle_ms;
+            }
+            let pressure_eff_idle = pq.idle_ms;
+            let pressure_most_left = pq.most_left;
+            if !pressure_scan_cut {
+                let mut looked = 0usize;
+                while let Some(at) = pq.pending.pop() {
+                    if pressure_bytes >= pressure_most_left {
+                        pq.pending.clear();
+                        break;
+                    }
+                    if out_of_time(looked, deadline) {
+                        pq.pending.push(at);
+                        break;
+                    }
+                    looked += 1;
+                    // SAFETY: `at` may have been dropped since an earlier slice;
+                    // `all.contains(&at)` under the table lock proves it is live.
+                    if !all.contains(&at) {
+                        continue;
+                    }
+                    let r = unsafe { &*(at as *const Resource) };
+                    let used = r.host.used.load(Relaxed);
+                    if used == 0
+                        || !fills(&r.desc)
+                        || !crate::host::long_ago(used, pressure_eff_idle, IDLE_FRAMES)
+                        || crate::texture::host_wrote(at)
+                    {
+                        continue;
+                    }
+                    let gone = {
+                        let mut made = if host_idle.is_some() {
+                            let Ok(made) = r.host.made.try_lock() else { continue };
+                            made
+                        } else {
+                            r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+                        };
+                        let idle = made.as_ref().is_some_and(|(host, _)| {
+                            crate::host::long_ago(r.host.used.load(Relaxed), pressure_eff_idle, IDLE_FRAMES)
+                                && std::sync::Arc::strong_count(host) == 1
+                                && crate::host::references(&host.texture) == 1
+                        });
+                        if idle {
+                            let pressure_gone = if host_idle.is_some() {
+                                let Backing::Address(address) = r.backing else { continue };
+                                if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+                                    continue;
+                                }
+                                let Some(size) = texture_layout(&r.desc)
+                                    .and_then(|layout| layout_footprint(&r.desc, &layout))
+                                    .and_then(|footprint| usize::try_from(footprint.size).ok())
+                                else {
+                                    continue;
+                                };
+                                let Some(reading) = crate::watch::title_memory_reading_now() else { continue };
+                                if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
+                                    continue;
+                                }
+                                made.take()
+                            } else {
+                                None
+                            };
+                            crate::texture::unstage(at as This);
+                            r.host.wanted.store(u32::MAX, Relaxed);
+                            r.host.used.store(0, Relaxed);
+                            pressure_gone.or_else(|| made.take())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((host, _)) = gone {
+                        r.host.gone.store(true, Relaxed);
+                        KINDS[2].fetch_add(1, Relaxed);
+                        KINDS[3].fetch_add(host.bytes, Relaxed);
+                        went += 1;
+                        bytes += host.bytes;
+                        pressure_bytes += host.bytes;
+                        if first.is_none() {
+                            first = Some(at);
+                        }
+                        crate::host::retire(host);
+                    }
+                }
+            }
+            pq.most_left = pq.most_left.saturating_sub(pressure_bytes);
+            pq.freed_bytes += pressure_bytes;
+            if pq.most_left == 0 || pq.pending.is_empty() {
+                SWEEP_LIMITED[0].fetch_add(1, Relaxed);
+                SWEEP_LIMITED[1].fetch_add(pq.started_most, Relaxed);
+                SWEEP_LIMITED[2].fetch_add(pq.freed_bytes, Relaxed);
+                SWEEP_LIMITED[3].fetch_add(pq.started_len, Relaxed);
+                pq.pending.clear();
+                PRESSURE_LEFT.store(0, Relaxed);
+            } else {
+                PRESSURE_LEFT.store(pq.pending.len(), Relaxed);
+            }
+        }
+    } else if most != u64::MAX && fresh {
+        if let Ok(mut pq) = PRESSURE_QUEUE.lock() {
+            pq.pending.clear();
+        }
+        PRESSURE_LEFT.store(0, Relaxed);
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -3237,28 +3400,23 @@ fn look_for_idle(fresh: bool) {
         }
         by_age.sort_unstable();
     }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
+    let part = if pressure_active || most != u64::MAX {
         0
-    } else if flush != 0 || whole || (idle_ms < 60_000 && !unmapped_only) {
+    } else if flush != 0 || whole {
         usize::MAX
+    } else if idle_ms < 60_000 && !unmapped_only {
+        if slice_allowed { all.len() } else { usize::MAX }
     } else {
         PART
     };
     // A part cut short by its time goes on where it stopped, with what was
     // left of it; a look by any other rule ends one left. Going on, nothing
     // else is looked at.
-    let sliced = part == PART;
+    let sliced = !pressure_active && most == u64::MAX && slice_allowed;
     let part = if sliced {
         match IDLE_LEFT.swap(0, Relaxed) {
             0 if !fresh => 0,
-            0 => PART,
+            0 => part,
             n => n,
         }
     } else {
@@ -3267,7 +3425,6 @@ fn look_for_idle(fresh: bool) {
     };
     let from = if sliced { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -3425,7 +3582,7 @@ fn look_for_idle(fresh: bool) {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
-    if most != u64::MAX && fresh {
+    if !pressure_active && most != u64::MAX && fresh {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
@@ -4113,14 +4270,83 @@ fn sweep_slice() -> Option<std::time::Duration> {
 static STREAMED_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(windows)]
 static IDLE_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Remaining entries in a sliced VRAM-pressure (`most != u64::MAX`) sweep.
+#[cfg(windows)]
+static PRESSURE_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Cursor into the texture table for sliced VRAM-pressure candidate scans.
+#[cfg(windows)]
+static PRESSURE_SCAN_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// True when VRAM is at/over budget so continuation slices run without the
+/// once-per-frame pacing gate.
+#[cfg(windows)]
+static PRESSURE_URGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Frame and timestamp of the last sweep slice so continuations run at most
+/// once per frame (or every 50 ms if frames are paused) unless urgent.
+#[cfg(windows)]
+static LAST_MORE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(windows)]
+static LAST_MORE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+struct PressureQueue {
+    /// Candidate resource addresses sorted newest-first so `.pop()` yields oldest-idle first.
+    pending: Vec<usize>,
+    most_left: u64,
+    idle_ms: u64,
+    started_most: u64,
+    started_len: u64,
+    freed_bytes: u64,
+}
+
+#[cfg(windows)]
+static PRESSURE_QUEUE: std::sync::Mutex<PressureQueue> = std::sync::Mutex::new(PressureQueue {
+    pending: Vec::new(),
+    most_left: 0,
+    idle_ms: 0,
+    started_most: 0,
+    started_len: 0,
+    freed_bytes: 0,
+});
+
+/// Sorts `(used_stamp, addr)` descending by timestamp so `.pop()` yields the
+/// oldest-idle candidate first in O(1).
+#[cfg(any(windows, test))]
+fn sort_oldest_last(entries: &mut [(u64, usize)]) {
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+}
+
+/// Whether a sliced sweep continuation should run on this submission.
+/// Caps continuations to at most one slice per frame (or every 50 ms if the
+/// frame counter is paused, e.g. during loading) unless `urgent` (VRAM at/over
+/// budget) is set.
+#[cfg(any(windows, test))]
+fn should_continue_slice(any_left: bool, urgent: bool, frame: u64, last_frame: u64, now_ms: u64, last_ms: u64) -> bool {
+    if !any_left {
+        return false;
+    }
+    if urgent {
+        return true;
+    }
+    frame != last_frame || now_ms >= last_ms.saturating_add(50)
+}
 
 /// Whether the last [`let_go_idle`] stopped at its time with a part of the
-/// table still to look at: the next submission goes on with it, without
-/// waiting for the next second.
+/// table still to look at: the next frame (or submission when over budget)
+/// goes on with it, without waiting for the next second.
 #[cfg(windows)]
 pub(crate) fn sweep_left() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    STREAMED_LEFT.load(Relaxed) != 0 || IDLE_LEFT.load(Relaxed) != 0
+    let any_left = STREAMED_LEFT.load(Relaxed) != 0
+        || IDLE_LEFT.load(Relaxed) != 0
+        || PRESSURE_LEFT.load(Relaxed) != 0;
+    should_continue_slice(
+        any_left,
+        PRESSURE_URGENT.load(Relaxed),
+        crate::frame::current(),
+        LAST_MORE_FRAME.load(Relaxed),
+        crate::host::now_ms(),
+        LAST_MORE_MS.load(Relaxed),
+    )
 }
 
 /// Whether a part of the table that has looked at `looked` textures stops
@@ -7800,5 +8026,29 @@ float4 lit() : SV_Target { return 1.0; }
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"
         );
+    }
+
+    #[test]
+    fn pressure_sweep_sorts_oldest_last_and_paces_slices() {
+        let mut entries = vec![(500, 0x30), (100, 0x10), (300, 0x20), (100, 0x08)];
+        super::sort_oldest_last(&mut entries);
+        // Popping from the back yields oldest-idle first (lowest timestamp, then lowest addr).
+        assert_eq!(entries.pop(), Some((100, 0x08)));
+        assert_eq!(entries.pop(), Some((100, 0x10)));
+        assert_eq!(entries.pop(), Some((300, 0x20)));
+        assert_eq!(entries.pop(), Some((500, 0x30)));
+        assert_eq!(entries.pop(), None);
+
+        // Nothing left -> never continues.
+        assert!(!super::should_continue_slice(false, false, 10, 9, 1000, 900));
+        assert!(!super::should_continue_slice(false, true, 10, 10, 1000, 1000));
+        // Same frame within 50 ms -> paced (at most one slice per frame).
+        assert!(!super::should_continue_slice(true, false, 10, 10, 1020, 1000));
+        // Next frame -> allowed.
+        assert!(super::should_continue_slice(true, false, 11, 10, 1020, 1000));
+        // Same frame but >= 50 ms elapsed (e.g. loading screen) -> allowed.
+        assert!(super::should_continue_slice(true, false, 10, 10, 1050, 1000));
+        // Urgent (VRAM >= budget) -> bypasses per-frame pacing gate.
+        assert!(super::should_continue_slice(true, true, 10, 10, 1001, 1000));
     }
 }
