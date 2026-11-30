@@ -1478,7 +1478,10 @@ extern "system" fn copy_texture_region(
     with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BOX, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_TEXTURE_COPY_LOCATION,
+        };
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
@@ -1534,7 +1537,7 @@ extern "system" fn copy_texture_region(
             return;
         }
         let mut from = src;
-        // Both sides are the same subresource of one host texture (set below).
+        let mut same_texture = false;
         let mut same = false;
         let mut src_texture: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
         let _upload; // keeps the source alive while this call records it
@@ -1577,10 +1580,11 @@ extern "system" fn copy_texture_region(
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            same_texture = texture.as_raw() == to.as_raw() && src.kind == 0 && dst.kind == 0;
+            same = same_texture && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            if same_texture && (src.footprint.offset as u32 == u32::MAX || dst.footprint.offset as u32 == u32::MAX) {
+                return;
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1672,7 +1676,21 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        // Keep the texture's tracked state at COPY_DEST. When the copy
+        // reads another subresource of this texture, make just that source
+        // readable for the copy and restore its state immediately after.
+        let move_source = |before, after| {
+            if same_texture {
+                let barrier = crate::host::transition_subresource(
+                    to, before, after, src.footprint.offset as u32,
+                );
+                // SAFETY: an open list and the source of this copy is live.
+                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+            }
+        };
+        move_source(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
         record_texture_copy(list, to, to_location, x, y, z, src_texture, from, host_box);
+        move_source(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -1694,6 +1712,12 @@ extern "system" fn copy_texture_region(
             let Some(other) = crate::resource::host_resource(twin) else { continue };
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
+            if same_texture {
+                if other.as_raw() == to.as_raw() {
+                    continue;
+                }
+                ensure_state(list, dst.resource, COPY_SOURCE);
+            }
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
@@ -4653,6 +4677,106 @@ mod tests {
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
         assert_eq!(release(tex), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_region_between_mips_of_one_texture() {
+        use crate::resource::{PAGEABLE_IIDS, ResourceDesc, buffer_bytes, create_committed, test_buffer};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null: This = std::ptr::null();
+
+        struct Owned(This);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                slot::<extern "system" fn(This) -> u32>(self.0, 0x10)(self.0);
+            }
+        }
+
+        const SIDE: usize = 8;
+        const HALF: usize = SIDE / 2;
+        const PITCH: usize = 256;
+        const MIP1_OFFSET: usize = SIDE * PITCH;
+        let (heap, _) = crate::resource::readback_test_descriptions();
+        #[repr(C, align(8))]
+        struct AlignedDesc([u32; 14]);
+        let desc = AlignedDesc([3, 0, 0, 0, SIDE as u32, 0, SIDE as u32, 0x20001, 28, 1, 0, 0, 0, 0]);
+        let mut texture = null;
+        assert_eq!(
+            create_committed(null, &heap, 0, desc.0.as_ptr().cast::<ResourceDesc>(),
+                0, null.cast(), &PAGEABLE_IIDS[0], &mut texture),
+            S_OK
+        );
+        let texture = Owned(texture);
+        let upload = Owned(test_buffer(MIP1_OFFSET as u64));
+        let output = Owned(test_buffer(((SIDE + HALF) * PITCH) as u64));
+        let (upload_data, _) = buffer_bytes(upload.0).unwrap();
+        let (output_data, _) = buffer_bytes(output.0).unwrap();
+        let pattern: [[u8; SIDE * 4]; SIDE] =
+            std::array::from_fn(|y| std::array::from_fn(|x| (1 + y * SIDE * 4 + x) as u8));
+        for (y, row) in pattern.iter().enumerate() {
+            // SAFETY: the upload buffer has SIDE rows of PITCH bytes.
+            unsafe { upload_data.add(y * PITCH).copy_from_nonoverlapping(row.as_ptr(), row.len()) };
+        }
+        let subresource = |index| {
+            // SAFETY: the subresource index is the first integer of the footprint union.
+            let mut footprint: crate::resource::PlacedFootprint = unsafe { std::mem::zeroed() };
+            footprint.offset = index;
+            CopyLocation { resource: texture.0, kind: 0, footprint }
+        };
+        let footprint = |buffer, offset: usize, side: usize| {
+            let layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: side as u32,
+                    Height: side as u32,
+                    Depth: 1,
+                    RowPitch: PITCH as u32,
+                },
+            };
+            CopyLocation {
+                resource: buffer,
+                kind: 1,
+                // SAFETY: the guest and native footprint have the same C layout.
+                footprint: unsafe { std::mem::transmute(layout) },
+            }
+        };
+
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let allocator = Owned(allocator);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator.0, null, &LIST_IIDS[1], &mut list), S_OK);
+        let list = Owned(list);
+        let commands = host_list(list.0).unwrap();
+
+        let (mip0, mip1) = (subresource(0), subresource(1));
+        copy_texture_region(list.0, &mip0, 0, 0, 0, &footprint(upload.0, 0, SIDE), null.cast());
+        let area = [2, 1, 0, (2 + HALF) as u32, (1 + HALF) as u32, 1];
+        copy_texture_region(list.0, &mip1, 0, 0, 0, &mip0, &area);
+        read_back(commands, footprint(output.0, 0, SIDE), 0, 0, 0, mip0, null.cast()).unwrap();
+        read_back(commands, footprint(output.0, MIP1_OFFSET, HALF), 0, 0, 0, mip1, null.cast()).unwrap();
+        commands.close();
+        host.execute(&[commands]);
+
+        let row = |offset, len| {
+            // SAFETY: both read backs completed and the requested rows fit the output buffer.
+            unsafe { std::slice::from_raw_parts(output_data.add(offset), len) }
+        };
+        for (y, expected) in pattern.iter().enumerate() {
+            assert_eq!(row(y * PITCH, SIDE * 4), expected);
+        }
+        for y in 0..HALF {
+            assert_eq!(row(MIP1_OFFSET + y * PITCH, HALF * 4), &pattern[y + 1][8..(8 + HALF * 4)]);
+        }
     }
 
     #[test]
