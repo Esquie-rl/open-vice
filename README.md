@@ -1,3 +1,24 @@
+# OpenVice
+
+Arbre de fusion de la famille VIctory, réglé pour une **RTX 4080 Laptop 12 Go**, qui fait tourner la
+version Xbox Series du jeu sur PC à partir de **la copie du joueur**. **Ce dépôt ne contient aucune donnée du
+jeu** (ni fichiers, ni code, ni ressources).
+
+- **Base** : [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) au commit
+  `41adb551`, elle-même bâtie sur [VIctory](https://github.com/Marvisak/VIctory) de Marvisak et ses
+  contributeurs. Licence GPL-3.0-or-later, comme eux.
+- **Ajouts** : 19 commits de [foxhelperfriend/VIctory-Fox](https://github.com/foxhelperfriend/VIctory-Fox),
+  le correctif des arbres qui clignotent (d'après [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab)
+  `0873f226`, lui-même d'après VIctory-NVIDIA `96fc904` par exotiquee), deux lanceurs
+  (`scripts/play-openvice.ps1`, profil visuel ; `scripts/play-openvice-vitesse.ps1`, profil vitesse).
+- **Tout le reste** (démarrage rapide, règles, provenance de chaque commit, mesures) : [OPENVICE.md](OPENVICE.md).
+- **État** : pas encore fluide. Sur la machine de référence en mode silencieux, 3,5 à 3,7 images par seconde,
+  limitées par le processeur ; ray tracing désactivé.
+
+Écrit avec l'aide d'une IA (Claude Code). Le README de la base suit, inchangé.
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
