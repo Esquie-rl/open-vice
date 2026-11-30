@@ -82,18 +82,55 @@ Sur un écran 16:10, garder `VICTORY_NATIVE_SIZE=2560x1440` (posé par le profil
 RTX 4080 Laptop 12 Go, i9-12900HX, 64 Go, Windows 11, mode **silencieux** de MSI Center, sauvegarde du
 prologue (2026-11-30). Médiane des mesures de 5 s en jeu.
 
-| Essai | Réglages | Médiane | Préparation (CPU) | GPU |
+| Essai | Réglages | Médiane | ms par image | Préparation (CPU) |
 |---|---|---|---|---|
-| A | `play-openvice.ps1`, upscaling du jeu, scène 1080p vers 1440p | 3,7 fps | 166 ms par image | 8,5 ms |
-| B | `play-openvice-vitesse.ps1`, DLSS Performance | 3,5 fps | 183 ms par image | 7,8 ms |
+| A | `play-openvice.ps1`, build release, upscaling du jeu 1080p vers 1440p | 3,7 fps | 265 | 166 ms |
+| B | `play-openvice-vitesse.ps1`, build release, DLSS Performance | 4,9 fps | 204 | 158 ms |
+| C | profil vitesse, build diagnostics, DLSS Performance, essai automatique | 5,2 fps | 193 | 142 ms |
+
+Médianes de sessions entières (A : 138 mesures de 5 s dans le monde, B : 44, C : 36), calculées par
+`scripts/measure-openvice.ps1 -AnalyzeOnly`. Les scènes ne sont pas identiques : ordres de grandeur.
 
 - La frame est limitée par **un seul thread**, celui qui prépare les soumissions : en mode silencieux le
   processeur reste vers 2,2 GHz (fréquence de base), un cœur à ~90 %, le GPU à ~6 %.
-- Dans ce thread : rafraîchissements des copies 30 à 44 ms par image (5 800 à 8 000, dont 85 % ne copient
-  rien), copies 14-15 ms, copies dans la mémoire de la carte 11-15 ms, interrogation du suivi d'écritures
-  8-10 ms. Les accélérations existantes (`WIDE_REFRESH`, `REFRESH_FRONT`, `REFRESH_AHEAD`) sont déjà actives.
-- Trois sessions, aucune perte de GPU, aucun plantage. Avec DLSS sans génération d'images, Streamline signale
-  une fois que `presentCommon()` n'est pas appelé (sans effet visible constaté).
+- Les accélérations existantes des rafraîchissements (`WIDE_REFRESH`, `REFRESH_FRONT`, `REFRESH_AHEAD`) sont
+  déjà actives par défaut.
+- Quatre sessions (dont une automatique), aucune perte de GPU, aucun plantage. Avec DLSS sans génération
+  d'images, Streamline signale une fois que `presentCommon()` n'est pas appelé (sans effet visible constaté).
+
+### Diagnostic : où part le temps (essai C, `VICTORY_REFRESH_KINDS=1`)
+
+Par image, tous threads, médianes :
+
+- Rafraîchissements des copies par type de mémoire du jeu : *write-combined* (mémoire d'envoi) 12,7 Mo en
+  15 ms ; **autre** : 207 rafraîchissements, 163 qui copient 21 Mo, en **202 ms**.
+- Dans ces 202 ms, copier les octets est petit (copies simples 22 ms ; lecture et comparaison des copies sur
+  la carte sous 0,1 ms). Le reste est la question « qu'est-ce que le jeu a écrit ? » (`crate::watch::writes`).
+- Suivi d'écritures : 219 demandes au noyau (`GetWriteWatch`) sur 1,3 Go en 7,5 ms seulement ; **123 ms
+  d'attente du verrou des gardes** et **49 ms de changements de protection** (environ 360 blocs remis en
+  lecture seule par image).
+- Conclusion : le coût principal est le cycle des gardes (le jeu écrit dans un bloc gardé, faute, ouverture,
+  copie, nouvelle protection), pas la copie des octets ni les appels `GetWriteWatch`.
+
+## Prochain essai (à faire, par n'importe qui)
+
+Deux réglages de la base visent exactement ce cycle et sont désactivés par défaut : `VICTORY_STORE_BESIDE=1`
+(une écriture du jeu qui fait faute est faite à côté de la garde : le bloc reste en lecture seule) et
+`VICTORY_COPY_BESIDE=1` (de même pour les `memcpy` et `memset` du jeu). Ils faisaient partie de la recette
+mesurée à 32 fps sur une RTX 4080 de bureau (fxceless/victory-fork#1268).
+
+```powershell
+$env:VICTORY_HOME = 'D:\Open Vice\home'     # avec une sauvegarde dans data\7952987A\saves
+$exe = 'D:\MaCopie\GTA6.Xbox.v1.0.2.1\game_scarlett_master.exe'
+.\scripts\measure-openvice.ps1 -Exe $exe -Label reference
+.\scripts\measure-openvice.ps1 -Exe $exe -Label beside -More 'VICTORY_STORE_BESIDE=1,VICTORY_COPY_BESIDE=1'
+```
+
+Chaque essai dure 6 à 15 minutes, sans personne au clavier : touches simulées, fermeture automatique (après
+3 minutes dans le monde, ou à la moindre perte du GPU). Il lance le jeu : seulement avec l'accord du
+propriétaire du PC. Garder le même mode d'alimentation pour les deux essais. Comparer les deux résumés
+(`VICTORY_HOME\measures`) : fps, préparation, attente des gardes, changements de protection ; les rapporter
+(des chiffres seulement) dans une issue, avec le GPU, le processeur et le mode d'alimentation.
 
 ## État (honnête)
 

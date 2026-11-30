@@ -23,6 +23,14 @@ Suis la section « Démarrage rapide » de `OPENVICE.md`. Demande à l'utilisate
 jeu, et un dossier de données hors du dépôt pour `VICTORY_HOME`. Le premier lancement se fait avec
 `-Preload`.
 
+## Mesurer, et la prochaine étape
+
+`scripts/measure-openvice.ps1` fait un essai sans personne au clavier (touches simulées, surveillant qui ferme
+le jeu) et écrit les médianes dans `VICTORY_HOME\measures` ; `-AnalyzeOnly <journal>` les calcule pour une
+session déjà faite. La prochaine étape du projet est l'essai décrit dans la section « Prochain essai »
+d'`OPENVICE.md` (`STORE_BESIDE` et `COPY_BESIDE` contre la référence). Demande l'accord de l'utilisateur avant
+de le lancer, puisqu'il ouvre le jeu.
+
 ## Avant de valider un changement
 
 ```powershell
