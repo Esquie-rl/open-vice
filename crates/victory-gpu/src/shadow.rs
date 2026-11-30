@@ -30,6 +30,8 @@ pub(crate) struct Shadow {
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
     landings: Mutex<Vec<u64>>,
+    /// Lock-free 4 KiB landing dirty bitmap (one bit per kernel page) when [`landed_fast`] is on.
+    landings_atomic: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -3556,6 +3558,12 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether lock-free word-scanned [`Shadow::landings_atomic`] is active
+/// (`VICTORY_LANDED_FAST=0` falls back to the mutex-guarded `Vec<u64>`).
+fn landed_fast() -> bool {
+    crate::toggled!("VICTORY_LANDED_FAST")
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -4757,6 +4765,51 @@ mod landing_tests {
         copy.take(title, title + PAGES * PAGE, true);
         assert_eq!(copy.take_dirty(), []);
     }
+
+    #[test]
+    fn take_landed_fast_path_and_multi_word_runs() {
+        // 136 pages spans 3 u64 bitmap words (0..64, 64..128, 128..136).
+        const PAGES: usize = 136;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        let write_byte = |page: usize, offset: usize, val: u8| {
+            // SAFETY: within `room`.
+            unsafe { ((title + page * KERNEL_PAGE + offset) as *mut u8).write_volatile(val) };
+        };
+        let page = |from: usize, to: usize| (title + from * KERNEL_PAGE, title + to * KERNEL_PAGE);
+
+        // Mark a landing in word 0 (page 2), then refresh word 1..2 (pages 64..134) where nothing landed.
+        copy.note_landing(2 * KERNEL_PAGE, 3 * KERNEL_PAGE);
+        let (from, to) = page(64, 134);
+        copy.take_landed(from, to);
+        assert_eq!(
+            copy.take_dirty(),
+            [(64 * KERNEL_PAGE, 134 * KERNEL_PAGE)],
+            "unlanded multi-word span must coalesce into one dirty copy run"
+        );
+
+        // Mixed multi-word span: pages 60..66 landed (straddling word 0->1), plus partial page 134 at end.
+        copy.note_landing(60 * KERNEL_PAGE, 66 * KERNEL_PAGE);
+        copy.note_landing(134 * KERNEL_PAGE, 134 * KERNEL_PAGE + 128);
+        write_byte(62, 11, 9); // title wrote landed page 62
+        let (from_mix, _) = page(58, 134);
+        let to_partial = title + 134 * KERNEL_PAGE + 64;
+        copy.take_landed(from_mix, to_partial);
+        let dirty = super::joined(copy.take_dirty());
+        assert_eq!(
+            dirty,
+            [(58 * KERNEL_PAGE, 60 * KERNEL_PAGE), (62 * KERNEL_PAGE, 63 * KERNEL_PAGE), (66 * KERNEL_PAGE, 134 * KERNEL_PAGE)]
+        );
+        assert_eq!(side[62 * KERNEL_PAGE + 11], 9);
+
+        // Whole pages 60..66 were cleared; partial page 134 kept its noted bit for the rest of page 134.
+        let (from_tail, to_tail) = page(134, 135);
+        copy.take_landed(from_tail, to_tail);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
 }
 
 #[cfg(test)]
@@ -5287,6 +5340,7 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
             landings: Mutex::default(),
+            landings_atomic: std::sync::OnceLock::new(),
             landing: Default::default(),
             width: Default::default(),
             buffer,
@@ -6665,6 +6719,24 @@ impl Shadow {
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
+        if landed_fast() {
+            let bits = self.landings_atomic.get_or_init(|| {
+                let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
+                (0..all.div_ceil(64)).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice()
+            });
+            let mut p = pages.start;
+            while p < pages.end {
+                let w = p / 64;
+                let until = ((w + 1) * 64).min(pages.end);
+                let mask = (u64::MAX >> (64 - (until - p))) << (p % 64);
+                if let Some(slot) = bits.get(w) {
+                    slot.fetch_or(mask, Ordering::Release);
+                }
+                p = until;
+            }
+            self.landing.store(true, Ordering::Release);
+            return;
+        }
         let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
         if bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
@@ -6688,7 +6760,70 @@ impl Shadow {
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
-        {
+        if landed_fast() {
+            let Some(bits) = self.landings_atomic.get() else {
+                return self.copy(from, to);
+            };
+            let p_start = from / KERNEL_PAGE - first;
+            let p_end = to.div_ceil(KERNEL_PAGE) - first;
+            if p_start >= p_end {
+                return self.copy(from, to);
+            }
+            let w_start = p_start / 64;
+            let w_end = p_end.div_ceil(64);
+            let mut any_noted = false;
+            for w in w_start..w_end {
+                let lo_b = p_start.saturating_sub(w * 64);
+                let hi_b = (p_end - w * 64).min(64);
+                let mask = (u64::MAX >> (64 - (hi_b - lo_b))) << lo_b;
+                if bits.get(w).is_some_and(|a| a.load(Ordering::Acquire) & mask != 0) {
+                    any_noted = true;
+                    break;
+                }
+            }
+            if !any_noted {
+                return self.copy(from, to);
+            }
+            let push_run = |runs: &mut Vec<(usize, usize, bool)>, a: usize, b: usize, noted: bool| {
+                if a >= b {
+                    return;
+                }
+                match runs.last_mut() {
+                    Some(last) if last.2 == noted && last.1 == a && (!noted || b - last.0 <= PAGE) => {
+                        last.1 = b;
+                    }
+                    _ => runs.push((a, b, noted)),
+                }
+            };
+            for w in w_start..w_end {
+                let word = bits.get(w).map_or(0, |a| a.load(Ordering::Acquire));
+                let w_p0 = (w * 64).max(p_start);
+                let w_p1 = ((w + 1) * 64).min(p_end);
+                if word == 0 {
+                    let a = ((first + w_p0) * KERNEL_PAGE).max(from);
+                    let b = ((first + w_p1) * KERNEL_PAGE).min(to);
+                    push_run(&mut runs, a, b, false);
+                    continue;
+                }
+                let mut clear_mask = 0u64;
+                for p in w_p0..w_p1 {
+                    let bit = p % 64;
+                    let noted = (word >> bit) & 1 != 0;
+                    let abs_p = first + p;
+                    let a = (abs_p * KERNEL_PAGE).max(from);
+                    let b = ((abs_p + 1) * KERNEL_PAGE).min(to);
+                    if noted && b - a == KERNEL_PAGE {
+                        clear_mask |= 1u64 << bit;
+                    }
+                    push_run(&mut runs, a, b, noted);
+                }
+                if clear_mask != 0
+                    && let Some(slot) = bits.get(w)
+                {
+                    slot.fetch_and(!clear_mask, Ordering::AcqRel);
+                }
+            }
+        } else {
             let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
             let mut at = from;
             while at < to {
