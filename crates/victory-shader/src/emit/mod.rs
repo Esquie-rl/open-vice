@@ -957,6 +957,19 @@ fn emit_strict(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // The clustered local-light loops go to local waves before folding (see
+                // [`light_loop_local`]): folded they cost ~96 ms a frame indoors.
+                if local_on && !exact_only && light_loop_local(&c.digest) {
+                    for (name, f) in &forms {
+                        if let Some((p, st, io, res)) = f {
+                            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                            report(&format!("local waves (light-loop bounds per host wave), {name}"), &local);
+                            if done(&local) {
+                                return local.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
+                }
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
@@ -1307,6 +1320,28 @@ fn safe_single_wave_widen(
 /// threads to a group has its per-lane branches taken wave-wide ([`widen`]) when no other form
 /// translates it, with `VICTORY_WAVE_WIDE` unset. Off for every other program: that form puts
 /// group barriers inside branches and loops (see [`emit_once`]).
+/// The clustered local-light compute programs (groups of 64, one console wave), which take
+/// each host wave of 32 as a wave of its own before they are folded. Their only wave values
+/// that are not the allocation idiom bound the light loop: the wave minimum and maximum of
+/// the pixels' z-bin light ranges (0x36a0..0x3740 in 2561af9577c47289) pick the 32-light
+/// words to walk, and the wave OR of the tiles' light masks (0x38dc) the lights in a word,
+/// each lane then shading only its own tile bits. A host wave's own minimum, maximum and OR
+/// hold every range and bit of its own lanes, so a lane skips only lights outside its own
+/// z-bin, which the binning puts there because they do not reach that depth. Folded (since
+/// 05d1c564 these took the fold before the approximate forms) each host lane shades two
+/// console lanes at 258 VGPRs, and indoors with many local lights the pass cost 96.6 ms a
+/// frame on an RTX 4090. `VICTORY_LIGHT_LOOP_LOCAL=0` folds them again.
+fn light_loop_local(digest: &[u8; 16]) -> bool {
+    const LIGHT_LOOPS: [[u8; 16]; 2] = [
+        // 2561af9577c47289 (the interior capture)
+        [0x92, 0x32, 0x87, 0x56, 0x09, 0x1f, 0x4d, 0xd7, 0x62, 0x49, 0x4d, 0xc0, 0x7e, 0x8d, 0x80, 0xac],
+        // c06aa62112ffba4c (the interior capture)
+        [0xcb, 0xa7, 0x9e, 0xd7, 0xe1, 0xb4, 0xe5, 0x27, 0x3f, 0xa4, 0x89, 0x5a, 0x50, 0x2c, 0xef, 0x0a],
+    ];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_LOOP_LOCAL").is_none_or(|v| v != "0")) && LIGHT_LOOPS.contains(digest)
+}
+
 fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
     const GROUPS_OF_64: [[u8; 16]; 17] = [
         [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
