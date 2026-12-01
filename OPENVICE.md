@@ -46,9 +46,14 @@ utilisé dans `host.rs` avant la barrière).
 
 ## Lanceur
 
-`scripts/play-openvice.ps1` : le lanceur de la base (`play-foxhound.ps1`) avec trois réglages posés par
-Open Vice (`VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_CARD_STEPS=1`, `VICTORY_TREE_FIX=1`). Chacun est justifié
-dans l'en-tête du script ; ce sont des rapports d'autres joueurs, pas des mesures faites ici.
+`scripts/play-openvice.ps1` (profil visuel) : le lanceur de la base (`play-foxhound.ps1`) avec
+`VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_CARD_STEPS=1`, `VICTORY_TREE_FIX=1` (rapports d'autres joueurs) et
+`VICTORY_D3D12_BACKGROUND=0` (mesuré ici, essai D).
+
+`scripts/play-openvice-vitesse.ps1` (profil vitesse) : la meilleure configuration mesurée (essai D) :
+`VICTORY_D3D12_BACKGROUND=0`, `VICTORY_STORE_BESIDE=1`, `VICTORY_COPY_BESIDE=1`, `VICTORY_WRITE_SITES` (une liste
+apprise par chaque joueur dans `VICTORY_HOME\write-sites.txt`, jamais dans le dépôt), avec les réglages de
+vitesse de la base. Chaque réglage est justifié dans l'en-tête du script.
 
 ## Démarrage rapide (autre PC, autre personne ou autre agent)
 
@@ -87,9 +92,16 @@ prologue (2026-11-30). Médiane des mesures de 5 s en jeu.
 | A | `play-openvice.ps1`, build release, upscaling du jeu 1080p vers 1440p | 3,7 fps | 265 | 166 ms |
 | B | `play-openvice-vitesse.ps1`, build release, DLSS Performance | 4,9 fps | 204 | 158 ms |
 | C | profil vitesse, build diagnostics, DLSS Performance, essai automatique | 5,2 fps | 193 | 142 ms |
+| D | comme C, plus `VICTORY_D3D12_BACKGROUND=0`, `STORE_BESIDE`, `COPY_BESIDE`, `WRITE_SITES` | **6,6 fps** | 151 | 115 ms |
 
-Médianes de sessions entières (A : 138 mesures de 5 s dans le monde, B : 44, C : 36), calculées par
+Médianes de sessions entières (A : 138 mesures de 5 s dans le monde, B : 44, C : 36, D : 41), calculées par
 `scripts/measure-openvice.ps1 -AnalyzeOnly`. Les scènes ne sont pas identiques : ordres de grandeur.
+
+Ce qui a fait le gain de D : `STORE_BESIDE` et `COPY_BESIDE` seuls divisaient par deux l'attente des gardes
+(136 à 68 ms) sans changer la fluidité (4,8 fps) ; avec `WRITE_SITES` en plus, 5,5 fps. C'est
+`VICTORY_D3D12_BACKGROUND=0` qui a apporté l'essentiel : la chronologie (`VICTORY_TIMELINE`) montrait quatre
+threads « D3D Background Thread » du pilote, qui recompilaient les shaders, occupés environ 61 % d'un cœur
+chacun, sur un processeur bridé par le mode silencieux.
 
 - La frame est limitée par **un seul thread**, celui qui prépare les soumissions : en mode silencieux le
   processeur reste vers 2,2 GHz (fréquence de base), un cœur à ~90 %, le GPU à ~6 %.
